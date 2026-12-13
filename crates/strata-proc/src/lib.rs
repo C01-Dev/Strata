@@ -2,7 +2,7 @@
 //! (Activity Monitor's "Memory") summed over the process and its descendants; Linux is PSS from
 //! `/proc/<pid>/smaps_rollup`, or a cgroup's `memory.current` where the daemon has one.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
@@ -93,8 +93,10 @@ pub fn spawn(
         .stdout(out.try_clone()?)
         .stderr(out)
         .process_group(0);
-    platform::join_cgroup(&mut command, cgroup)?;
-    command.spawn()
+    let cgroup_file = platform::join_cgroup(&mut command, cgroup)?;
+    let child = command.spawn();
+    drop(cgroup_file);
+    child
 }
 
 fn send(pid: u32, sig: i32) {
@@ -187,8 +189,8 @@ mod platform {
         (!raw.is_empty()).then(|| PathBuf::from(String::from_utf8_lossy(&raw).into_owned()))
     }
 
-    pub fn join_cgroup(_: &mut Command, _: Option<&Path>) -> io::Result<()> {
-        Ok(())
+    pub fn join_cgroup(_: &mut Command, _: Option<&Path>) -> io::Result<Option<File>> {
+        Ok(None)
     }
 }
 
@@ -242,15 +244,16 @@ mod platform {
     }
 
     /// The child writes "0" (itself) to the cgroup's `cgroup.procs` between fork and exec. The file
-    /// is opened before forking so the child only makes a `write` call (async-signal-safe).
-    pub fn join_cgroup(command: &mut Command, cgroup: Option<&Path>) -> io::Result<()> {
-        use std::os::fd::IntoRawFd;
-        let Some(cg) = cgroup else { return Ok(()) };
-        let fd = OpenOptions::new()
-            .write(true)
-            .open(cg.join("cgroup.procs"))?
-            .into_raw_fd();
-        // SAFETY: the closure only calls write(2) on an open descriptor.
+    /// is opened before forking so the child only makes a `write` call (async-signal-safe), and
+    /// returned so the parent keeps it open across `spawn` and closes it immediately after.
+    pub fn join_cgroup(command: &mut Command, cgroup: Option<&Path>) -> io::Result<Option<File>> {
+        use std::os::fd::AsRawFd;
+        let Some(cg) = cgroup else { return Ok(None) };
+        let procs = cg.join("cgroup.procs");
+        let file = OpenOptions::new().write(true).open(procs)?;
+        let fd = file.as_raw_fd();
+        // SAFETY: `file` stays open in the parent across `Command::spawn` (where the forked child
+        // runs this closure), and the closure only calls async-signal-safe `write(2)` on `fd`.
         unsafe {
             command.pre_exec(move || {
                 if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
@@ -260,7 +263,7 @@ mod platform {
                 }
             });
         }
-        Ok(())
+        Ok(Some(file))
     }
 }
 
@@ -388,5 +391,34 @@ mod tests {
                 .iter()
                 .any(|(pid, addr)| *pid == std::process::id() && addr.port() == port)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_with_cgroup_closes_cgroup_procs_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg = dir.path().join("cg");
+        fs::create_dir(&cg).unwrap();
+        let procs = cg.join("cgroup.procs");
+        fs::write(&procs, "").unwrap();
+        let target = procs.canonicalize().unwrap();
+        let open_fds = || {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|e| fs::read_link(e.path()).is_ok_and(|p| p == target))
+                .count()
+        };
+        let log = dir.path().join("spawn.log");
+        for _ in 0..3 {
+            let mut child = spawn("true", dir.path(), &[], &log, Some(&cg)).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(open_fds(), 0, "leaked fd after spawn");
+        }
+        assert_eq!(fs::read_to_string(&procs).unwrap(), "0");
+        let missing = dir.path().join("missing");
+        let res = spawn("true", &missing, &[], &log, Some(&cg));
+        assert!(res.is_err());
+        assert_eq!(open_fds(), 0, "leaked fd on failed spawn");
     }
 }
