@@ -454,9 +454,142 @@ pub fn delete_merged_branch(root: &Path, branch: &str) -> Result<()> {
     git(root, &["branch", "-d", branch]).map(drop)
 }
 
-/// `None` when HEAD is detached.
+#[derive(Debug, PartialEq, Eq)]
+enum Head {
+    Branch(String),
+    Detached(String),
+}
+
+/// A 40-char SHA-1 or 64-char SHA-256 hex object id.
+fn is_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strips trailing `\r`/`\n` from a single-line git metadata file; `None` if empty or multi-line.
+fn single_line(text: &str) -> Option<&str> {
+    let line = text.trim_end_matches(['\r', '\n']);
+    (!line.is_empty() && !line.contains(['\r', '\n'])).then_some(line)
+}
+
+fn read_single_line(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    single_line(&text).map(str::to_string)
+}
+
+/// The git metadata folder for a checkout root (`<path>/.git` dir, or the target of a
+/// `<path>/.git` gitfile). `None` if `<path>/.git` is missing or malformed.
+fn gitdir_of(path: &Path) -> Option<PathBuf> {
+    let dot_git = path.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let line = single_line(&text)?;
+    let rest = line.strip_prefix("gitdir:")?;
+    let target = rest.trim_start_matches([' ', '\t']);
+    (!target.is_empty()).then(|| path.join(target))
+}
+
+fn read_head_file(head: &Path) -> Option<Head> {
+    let text = std::fs::read_to_string(head).ok()?;
+    let line = single_line(&text)?;
+    if let Some(target) = line.strip_prefix("ref:") {
+        let target = target.trim_start_matches([' ', '\t']);
+        let branch = target.strip_prefix("refs/heads/")?;
+        // Reftable repos write a placeholder `refs/heads/.invalid`; let git resolve them.
+        if branch.is_empty() || branch == ".invalid" {
+            return None;
+        }
+        return Some(Head::Branch(branch.to_string()));
+    }
+    is_oid(line).then(|| Head::Detached(line.to_string()))
+}
+
+/// Reads `<gitdir>/HEAD` directly without spawning git. `None` when `.git` or `HEAD` is missing,
+/// malformed, or uses a non-standard ref format so callers can fall back to the git CLI.
+fn read_head(path: &Path) -> Option<Head> {
+    read_head_file(&gitdir_of(path)?.join("HEAD"))
+}
+
+/// Resolves `refs/heads/<branch>` in `gitdir` from loose refs or `packed-refs` without spawning
+/// git. `None` when the branch is absent, symbolic, shadowed by a tag, or uses reftables.
+fn resolve_branch_oid(gitdir: &Path, branch: &str) -> Option<String> {
+    let bad = |p: &str| p.is_empty() || p == "." || p == "..";
+    if branch.is_empty() || branch.split('/').any(bad) {
+        return None;
+    }
+    if gitdir.join("reftable").exists() || gitdir.join("refs/tags").join(branch).exists() {
+        return None;
+    }
+    let loose = gitdir.join("refs/heads").join(branch);
+    match std::fs::read_to_string(&loose) {
+        Ok(text) => {
+            let line = single_line(&text)?;
+            return is_oid(line).then(|| line.to_string());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let packed_path = gitdir.join("packed-refs");
+    let packed = std::fs::read_to_string(packed_path).ok()?;
+    let want_head = format!("refs/heads/{branch}");
+    let want_tag = format!("refs/tags/{branch}");
+    let mut found = None;
+    for line in packed.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(['#', '^']) {
+            continue;
+        }
+        let Some((oid, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if name == want_tag {
+            return None;
+        }
+        if name == want_head && is_oid(oid) {
+            found = Some(oid.to_string());
+        }
+    }
+    found
+}
+
+fn worktree_at_branch_inner(root: &Path, worktree: &Path, branch: &str) -> Option<bool> {
+    let root_gitdir = gitdir_of(root)?;
+    let wt_gitdir = gitdir_of(worktree)?;
+    let commondir = read_single_line(&wt_gitdir.join("commondir"))?;
+    if !same_path(&wt_gitdir.join(commondir), &root_gitdir) {
+        return None;
+    }
+    let backlink = read_single_line(&wt_gitdir.join("gitdir"))?;
+    if !same_path(&wt_gitdir.join(backlink), &worktree.join(".git")) {
+        return None;
+    }
+    let Head::Detached(wt_oid) = read_head_file(&wt_gitdir.join("HEAD"))? else {
+        return None;
+    };
+    let branch_oid = resolve_branch_oid(&root_gitdir, branch)?;
+    Some(wt_oid == branch_oid)
+}
+
+/// Whether `worktree` is a registered detached worktree of `root` already at `branch`'s commit,
+/// checked directly from git's ref and worktree files without spawning git. Returns `false` on
+/// any mismatch or unfamiliar layout so callers fall back to the git CLI.
+pub fn worktree_at_branch(root: &Path, worktree: &Path, branch: &str) -> bool {
+    worktree_at_branch_inner(root, worktree, branch).unwrap_or(false)
+}
+
+/// `None` when HEAD is detached. Reads `<gitdir>/HEAD` directly to avoid spawning git on every
+/// maintenance tick, falling back to `git symbolic-ref` when `.git` or `HEAD` is non-standard.
 pub fn current_branch(path: &Path) -> Result<Option<String>> {
-    Ok(git(path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok())
+    match read_head(path) {
+        Some(Head::Branch(branch)) => Ok(Some(branch)),
+        Some(Head::Detached(_)) => Ok(None),
+        None => Ok(git(path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()),
+    }
 }
 
 /// Commit id of `rev`.
@@ -822,5 +955,155 @@ mod tests {
         assert_eq!(changes(&root).unwrap(), 0);
         let shared = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
         assert_eq!(shared.matches("/.claude/rules/strata.md").count(), 1);
+    }
+
+    #[test]
+    fn current_branch_reads_head_without_spawning_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let branch_of = |p: &Path| current_branch(p).unwrap();
+
+        // Normal `.git/` dir without objects/refs: `git` rejects it, proving direct reads.
+        let normal = tmp.path().join("normal");
+        std::fs::create_dir_all(normal.join(".git")).unwrap();
+        let head = normal.join(".git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read_head(&normal), Some(Head::Branch("main".into())));
+        assert_eq!(branch_of(&normal).as_deref(), Some("main"));
+
+        // Nested branch name with `/` and CRLF line ending.
+        std::fs::write(&head, "ref: refs/heads/feat/auth/login\r\n").unwrap();
+        assert_eq!(branch_of(&normal).as_deref(), Some("feat/auth/login"));
+
+        // Detached HEAD (SHA-1 and SHA-256).
+        std::fs::write(&head, format!("{sha1}\n")).unwrap();
+        assert_eq!(read_head(&normal), Some(Head::Detached(sha1.into())));
+        assert_eq!(branch_of(&normal), None);
+        std::fs::write(&head, format!("{sha256}\r\n")).unwrap();
+        assert_eq!(read_head(&normal), Some(Head::Detached(sha256.into())));
+        assert_eq!(branch_of(&normal), None);
+
+        // Linked worktrees: relative `gitdir:` with CRLF and absolute `gitdir:`.
+        let meta = tmp.path().join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let meta_head = meta.join("HEAD");
+        std::fs::write(&meta_head, "ref: refs/heads/team/sub\r\n").unwrap();
+
+        let wt_rel = tmp.path().join("wt-rel");
+        std::fs::create_dir_all(&wt_rel).unwrap();
+        std::fs::write(wt_rel.join(".git"), "gitdir: ../meta\r\n").unwrap();
+        assert_eq!(branch_of(&wt_rel).as_deref(), Some("team/sub"));
+
+        let wt_abs = tmp.path().join("wt-abs");
+        std::fs::create_dir_all(&wt_abs).unwrap();
+        let abs_gitdir = format!("gitdir: {}\n", meta.display());
+        std::fs::write(wt_abs.join(".git"), abs_gitdir).unwrap();
+        assert_eq!(branch_of(&wt_abs).as_deref(), Some("team/sub"));
+        std::fs::write(&meta_head, format!("{sha1}\n")).unwrap();
+        assert_eq!(read_head(&wt_abs), Some(Head::Detached(sha1.into())));
+        assert_eq!(branch_of(&wt_abs), None);
+
+        // Missing `.git`, malformed `.git` gitfiles, missing `HEAD`, and malformed `HEAD`.
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(read_head(&empty), None);
+        assert_eq!(branch_of(&empty), None);
+
+        let bad_git = tmp.path().join("bad-git");
+        std::fs::create_dir_all(&bad_git).unwrap();
+        for text in [
+            "",
+            "not a gitdir\n",
+            "gitdir:   \n",
+            "gitdir: ../missing\n",
+            "gitdir: ../meta\nextra\n",
+        ] {
+            std::fs::write(bad_git.join(".git"), text).unwrap();
+            assert_eq!(read_head(&bad_git), None, "{text:?}");
+            assert_eq!(branch_of(&bad_git), None, "{text:?}");
+        }
+
+        let bad_head = tmp.path().join("bad-head");
+        std::fs::create_dir_all(bad_head.join(".git")).unwrap();
+        assert_eq!(read_head(&bad_head), None);
+        assert_eq!(branch_of(&bad_head), None);
+        for text in [
+            "",
+            "not-a-ref-or-oid\n",
+            "ref: refs/heads/\n",
+            "ref: refs/heads/.invalid\n",
+            "ref: refs/heads/main\nextra\n",
+        ] {
+            std::fs::write(bad_head.join(".git/HEAD"), text).unwrap();
+            assert_eq!(read_head(&bad_head), None, "{text:?}");
+            assert_eq!(branch_of(&bad_head), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn current_branch_handles_real_worktrees_and_subdirectories() {
+        let (dir, root) = repo();
+        let branch_of = |p: &Path| current_branch(p).unwrap();
+        assert_eq!(read_head(&root), Some(Head::Branch("main".into())));
+        assert_eq!(branch_of(&root).as_deref(), Some("main"));
+
+        // Subdirectories have no `.git`, so `current_branch` falls back to `git`.
+        let sub = root.join("nested/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(read_head(&sub), None);
+        assert_eq!(branch_of(&sub).as_deref(), Some("main"));
+
+        let wt = dir.path().join("wt");
+        add(&root, &wt, "feat/idle-tick", Some("main")).unwrap();
+        let want = Head::Branch("feat/idle-tick".into());
+        assert_eq!(read_head(&wt), Some(want));
+        assert_eq!(branch_of(&wt).as_deref(), Some("feat/idle-tick"));
+
+        let base = dir.path().join("base");
+        add_detached(&root, &base, "main").unwrap();
+        assert!(matches!(read_head(&base), Some(Head::Detached(_))));
+        assert_eq!(branch_of(&base), None);
+    }
+
+    #[test]
+    fn worktree_at_branch_tracks_loose_and_packed_refs() {
+        let (dir, root) = repo();
+        let base = dir.path().join("base");
+        add_detached(&root, &base, "main").unwrap();
+        assert!(worktree_at_branch(&root, &base, "main"));
+
+        // Packed refs: loose `refs/heads/main` is gone, `packed-refs` still matches.
+        git(&root, &["pack-refs", "--all"]).unwrap();
+        assert!(!root.join(".git/refs/heads/main").exists());
+        assert!(worktree_at_branch(&root, &base, "main"));
+
+        // Advancing `main` writes a new loose ref that overrides `packed-refs`.
+        std::fs::write(root.join("README.md"), "updated\n").unwrap();
+        git(&root, &["add", "README.md"]).unwrap();
+        commit(&root);
+        assert!(!worktree_at_branch(&root, &base, "main"));
+
+        let head = resolve(&root, "main").unwrap();
+        checkout_detached(&base, &head).unwrap();
+        assert!(worktree_at_branch(&root, &base, "main"));
+
+        // Nested branch names match; missing, traversal, or shadowed refs fall back (`false`).
+        git(&root, &["branch", "release/v1"]).unwrap();
+        assert!(worktree_at_branch(&root, &base, "release/v1"));
+        assert!(!worktree_at_branch(&root, &base, "nope"));
+        assert!(!worktree_at_branch(&root, &base, "../HEAD"));
+        assert!(!worktree_at_branch(&root, &base, ""));
+
+        git(&root, &["tag", "release/v1"]).unwrap();
+        assert!(!worktree_at_branch(&root, &base, "release/v1"));
+
+        // Non-detached worktree or hand-deleted folder returns `false`.
+        let wt = dir.path().join("wt");
+        add(&root, &wt, "feat", Some("main")).unwrap();
+        assert!(!worktree_at_branch(&root, &wt, "feat"));
+
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!worktree_at_branch(&root, &base, "main"));
     }
 }

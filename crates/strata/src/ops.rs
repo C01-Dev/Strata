@@ -98,6 +98,9 @@ fn repo_for(d: &Daemon, root: &Path) -> Result<(Repo, Config)> {
 /// current commit. Returns the path and whether it moved.
 fn ensure_base(root: &Path, cfg: &Config) -> Result<(PathBuf, bool)> {
     let path = base_path(root, cfg);
+    if git::worktree_at_branch(root, &path, &cfg.repo.base) {
+        return Ok((path, false));
+    }
     let commit = git::resolve(root, &cfg.repo.base).map_err(|_| {
         Error::Refused(format!(
             "base branch {:?} not found; set repo.base in strata.toml",
