@@ -1,9 +1,9 @@
 //! Process supervision (PLAN 3.1). Every command runs in its agent's worktree as the leader of a
-//! new process group, with `PORT`, `STRATA_AGENT` and `STRATA_URL` set and output in
-//! `$STRATA_HOME/logs/<agent>/`. Strata records every process it sees in the tree (pid and start
-//! time), because children can leave the group; stopping signals the group and all of them
-//! (SIGTERM, 5 s, SIGKILL). After a daemon restart a process is re-adopted only when both its pid
-//! and its start time match.
+//! new process group, with `dev.port_env` (default `PORT`), `STRATA_AGENT` and `STRATA_URL` set
+//! and output in `$STRATA_HOME/logs/<agent>/`. Strata records every process it sees in the tree
+//! (pid and start time), because children can leave the group; stopping signals the group and all
+//! of them (SIGTERM, 5 s, SIGKILL). After a daemon restart a process is re-adopted only when both
+//! its pid and its start time match.
 
 use crate::api::Daemon;
 use crate::ops::log_dir;
@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use strata_core::store::{Agent, Process};
+use strata_core::config::Config;
+use strata_core::store::{Agent, Process, Repo};
 use strata_core::{Error, Result};
 use tokio::sync::watch;
 
@@ -237,6 +238,23 @@ pub fn recover(d: &Daemon) -> Result<Vec<Process>> {
     Ok(dead)
 }
 
+/// Environment variable for a dev server's port (`dev.port_env`, falling back to `PORT`).
+fn port_env(cfg: &Config) -> &str {
+    let name = cfg.dev.port_env.trim();
+    if name.is_empty() { "PORT" } else { name }
+}
+
+/// Environment variables and proxy URL for an agent's dev server.
+fn dev_env(agent: &str, repo: &Repo, cfg: &Config, port: u16) -> (Vec<(String, String)>, String) {
+    let url = crate::ports::url(agent, repo, cfg);
+    let env = vec![
+        ("STRATA_AGENT".to_string(), agent.to_string()),
+        (port_env(cfg).to_string(), port.to_string()),
+        ("STRATA_URL".to_string(), url.clone()),
+    ];
+    (env, url)
+}
+
 /// After `recover`: restart dev servers that died with the machine, in repos that set
 /// `dev.restart = true` (PLAN: "dev servers restart only if dev.restart = true").
 pub fn restart_dev_servers(d: &Arc<Daemon>, dead: Vec<Process>) {
@@ -252,15 +270,21 @@ pub fn restart_dev_servers(d: &Arc<Daemon>, dead: Vec<Process>) {
             Some((agent, repo))
         })();
         let Some((agent, repo)) = found else { continue };
-        let restart = strata_core::config::Config::load(&repo.root).is_ok_and(|c| c.dev.restart);
-        if !restart || agent.state != strata_core::store::AgentState::Ready {
+        let Ok(cfg) = Config::load(&repo.root) else {
+            continue;
+        };
+        if !cfg.dev.restart || agent.state != strata_core::store::AgentState::Ready {
             continue;
         }
-        let mut env = vec![("STRATA_AGENT".to_string(), agent.name.clone())];
-        if let Some(port) = p.port {
-            env.push(("PORT".into(), port.to_string()));
-        }
-        match start(d, &agent, "dev", &p.cmd, &env, p.port) {
+        let port = match crate::ports::ensure_free(d, &agent, &cfg) {
+            Ok(port) => port,
+            Err(e) => {
+                tracing::warn!(agent = agent.name, "restarting dev server: {e}");
+                continue;
+            }
+        };
+        let (env, _) = dev_env(&agent.name, &repo, &cfg, port);
+        match start(d, &agent, "dev", &p.cmd, &env, Some(port)) {
             Ok(id) => tracing::info!(agent = agent.name, id, "restarted dev server (dev.restart)"),
             Err(e) => tracing::warn!(agent = agent.name, "restarting dev server: {e}"),
         }
@@ -421,7 +445,6 @@ pub struct ProcRequest {
 /// returns at once; `run` waits for the command, up to `timeout_s`, and returns its output.
 pub async fn request(d: &Arc<Daemon>, name: String, req: ProcRequest) -> Result<Value> {
     let (repo, agent, cfg) = crate::ops::ready_agent(d, &req.repo, &name)?;
-    let mut env = vec![("STRATA_AGENT".to_string(), agent.name.clone())];
     match req.kind.as_str() {
         "dev" => {
             if let Some(p) = d
@@ -439,9 +462,7 @@ pub async fn request(d: &Arc<Daemon>, name: String, req: ProcRequest) -> Result<
             crate::ports::ensure_proxy(d, cfg.dev.proxy_port).await?;
             let port = crate::ports::ensure_free(d, &agent, &cfg)?;
             let cmd = dev_command(&agent.path, req.cmd, cfg.dev.command.clone(), port)?;
-            let url = crate::ports::url(&agent.name, &repo, &cfg);
-            env.push(("PORT".into(), port.to_string()));
-            env.push(("STRATA_URL".into(), url.clone()));
+            let (env, url) = dev_env(&agent.name, &repo, &cfg, port);
             let id = start(d, &agent, "dev", &cmd, &env, Some(port))?;
             tokio::spawn(crate::ports::confirm(
                 d.clone(),
@@ -457,6 +478,7 @@ pub async fn request(d: &Arc<Daemon>, name: String, req: ProcRequest) -> Result<
             let cmd = req
                 .cmd
                 .ok_or_else(|| Error::Refused("run needs a command".into()))?;
+            let env = vec![("STRATA_AGENT".to_string(), agent.name.clone())];
             let id = start(d, &agent, "run", &cmd, &env, None)?;
             let timeout = Duration::from_secs(req.timeout_s.unwrap_or(600));
             let outcome = wait(d, id, timeout).await;
@@ -523,4 +545,49 @@ pub fn owned(d: &Daemon, id: i64, agent: Option<&str>) -> Result<Process> {
         }
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo() -> Repo {
+        Repo {
+            id: 1,
+            root: PathBuf::from("/src/myapp"),
+            base_branch: "main".into(),
+            ts_version: None,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn port_env_uses_config_and_falls_back_to_port() {
+        let env_for = |toml: &str| port_env(&Config::parse(toml).unwrap()).to_string();
+        assert_eq!(env_for(""), "PORT");
+        assert_eq!(env_for("[dev]\nport_env = \"APP_PORT\""), "APP_PORT");
+        assert_eq!(
+            env_for("[dev]\nport_env = \"  CUSTOM_PORT  \""),
+            "CUSTOM_PORT"
+        );
+        assert_eq!(env_for("[dev]\nport_env = \"\""), "PORT");
+        assert_eq!(env_for("[dev]\nport_env = \"   \""), "PORT");
+    }
+
+    #[test]
+    fn dev_env_sets_agent_port_and_url() {
+        let toml = "[dev]\nport_env = \"APP_PORT\"\nproxy_port = 7355\napp = \"web\"";
+        let cfg = Config::parse(toml).unwrap();
+        let (env, url) = dev_env("fix-login", &repo(), &cfg, 4123);
+        assert_eq!(url, "http://fix-login.web.localhost:7355");
+        assert_eq!(
+            env,
+            [
+                ("STRATA_AGENT".to_string(), "fix-login".to_string()),
+                ("APP_PORT".to_string(), "4123".to_string()),
+                ("STRATA_URL".to_string(), url),
+            ]
+        );
+    }
 }

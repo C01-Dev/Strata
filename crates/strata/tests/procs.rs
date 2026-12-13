@@ -5,6 +5,7 @@ mod common;
 
 use common::{Env, initialized, wait_until};
 use serde_json::{Value, json};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -248,4 +249,71 @@ fn stop_from_the_cli() {
     assert_eq!(process(&e, "a", id)["state"], "stopped");
     assert_eq!(e.strata(&["stop", "a"]), "a has nothing running\n");
     assert!(e.strata_err(&["stop", "nobody"]).contains("no agent named"));
+}
+
+fn proxy_port(e: &Env) -> u16 {
+    let config = std::fs::read_to_string(e.root.join("strata.toml")).unwrap();
+    config
+        .lines()
+        .find_map(|l| l.strip_prefix("proxy_port = "))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn dev_uses_configured_port_env() {
+    let e = initialized();
+    let config = std::fs::read_to_string(e.root.join("strata.toml")).unwrap();
+    let updated = config.replace("port_env = \"PORT\"", "port_env = \"APP_PORT\"");
+    std::fs::write(e.root.join("strata.toml"), updated).unwrap();
+    let proxy = proxy_port(&e);
+    e.strata(&["new", "a"]);
+    let out = post(
+        &e,
+        "/v1/agents/a/procs",
+        json!({
+            "repo": e.root,
+            "kind": "dev",
+            "cmd": "echo app=$APP_PORT url=$STRATA_URL; sleep 300"
+        }),
+    );
+    let port = out["port"].as_u64().unwrap();
+    let expected = format!("app={port} url=http://a.app.localhost:{proxy}");
+    wait_until("custom port_env written", || {
+        e.strata(&["logs", "a"]).contains(&expected)
+    });
+}
+
+#[test]
+fn restarted_dev_server_moves_off_taken_port_and_gets_env() {
+    let e = initialized();
+    let config = std::fs::read_to_string(e.root.join("strata.toml")).unwrap();
+    let updated = config
+        .replace("restart = false", "restart = true")
+        .replace("port_env = \"PORT\"", "port_env = \"APP_PORT\"");
+    std::fs::write(e.root.join("strata.toml"), updated).unwrap();
+    let proxy = proxy_port(&e);
+    e.strata(&["new", "a"]);
+    let (id, pid) = dev(&e, "a", "echo app=$APP_PORT url=$STRATA_URL; sleep 300");
+    let old_port = process(&e, "a", id)["port"].as_u64().unwrap() as u16;
+    let daemon = e.status()["pid"].to_string();
+    Command::new("kill").args(["-9", &daemon]).status().unwrap();
+    common::kill_group(pid);
+    // Hold the old port so `dev.restart` must move the server to another free port.
+    let _outsider = TcpListener::bind(("127.0.0.1", old_port)).unwrap();
+    e.strata(&["daemon", "start"]);
+    let newest = &e.agent("a").unwrap()["processes"][0];
+    assert_eq!(newest["state"], "running");
+    let new_port = newest["port"].as_u64().unwrap() as u16;
+    assert_ne!(new_port, old_port);
+    let agent_port = e.agent("a").unwrap()["port"].as_u64();
+    assert_eq!(agent_port, Some(u64::from(new_port)));
+    let expected = format!("app={new_port} url=http://a.app.localhost:{proxy}");
+    wait_until("restarted dev server env written", || {
+        e.strata(&["logs", "a"]).contains(&expected)
+    });
 }

@@ -280,6 +280,12 @@ async fn without_the_checker_conflicts_still_names_files_git_cannot_merge() {
         text,
         "You and b both changed README.md and git cannot merge the two versions.\nTypes were not checked together: TypeScript is not installed in node_modules, so the shared checker is off (it needs 7.1 or later)."
     );
+    let (err, status_text) = call(&client, "strata_status", json!({})).await;
+    assert!(!err, "{status_text}");
+    let expected =
+        "checker: no shared checker (1 pair(s) of agents checked for files git cannot merge)";
+    assert!(status_text.contains(expected), "{status_text}");
+    assert!(!status_text.contains("TypeScript "), "{status_text}");
     client.cancel().await.unwrap();
 
     let status = e.status();

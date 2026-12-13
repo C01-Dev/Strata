@@ -169,6 +169,87 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Io(std::io::Error::other(e)))?
 }
 
+fn format_status(agent: &Agent, status: &Value) -> String {
+    let name = agent.name.as_str();
+    let path = agent.path.to_str().unwrap_or_default();
+    let me = status["repos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|r| r["agents"].as_array().cloned().unwrap_or_default())
+        .find(|a| a["name"] == name && a["path"] == path);
+    let checker = status["checker"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|g| g["repo"] == agent.repo.to_str().unwrap_or_default());
+    let checker_line = match checker {
+        None => "no snapshot yet (created on the first check)".to_string(),
+        Some(g) => match g["typescript"].as_str().filter(|t| !t.is_empty()) {
+            Some(ts) => {
+                let snap = g["agents"]
+                    .as_array()
+                    .and_then(|all| all.iter().find(|a| a["name"] == name));
+                let sharing = match snap.map(|s| &s["sharing"]) {
+                    Some(s) if s["mode"] == "shared" => "shared".to_string(),
+                    Some(s) => format!("unshared ({})", s["reason"].as_str().unwrap_or("?")),
+                    None => "no snapshot yet (created on the first check)".into(),
+                };
+                format!("{sharing}, TypeScript {ts}")
+            }
+            // A repo without the shared checker: git's merges are still checked.
+            None => match g["pairs_checked"].as_u64().unwrap_or(0) {
+                0 => "no shared checker".to_string(),
+                n => format!(
+                    "no shared checker ({n} pair(s) of agents checked for files git cannot merge)"
+                ),
+            },
+        },
+    };
+    let field = |k: &str| {
+        me.as_ref()
+            .and_then(|m| m[k].as_str())
+            .unwrap_or("?")
+            .to_string()
+    };
+    let running: String = me
+        .as_ref()
+        .and_then(|m| m["processes"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| p["state"] == "running")
+        .map(|p| {
+            format!(
+                "\nprocess {} ({}): {}",
+                p["id"],
+                p["kind"].as_str().unwrap_or("?"),
+                p["cmd"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    let memory = me
+        .as_ref()
+        .and_then(|m| m["memory_bytes"].as_u64())
+        .unwrap_or(0)
+        / 1048576;
+    let budget = me
+        .as_ref()
+        .and_then(|m| m["budget"].as_str())
+        .unwrap_or("ok")
+        .to_string();
+    let port = me
+        .as_ref()
+        .map(|m| m["port"].to_string())
+        .unwrap_or_default();
+    format!(
+        "agent: {}\nworktree: {}\nbranch: {}\nstate: {}\nport: {port}\nmemory: {memory} MB (budget: {budget})\nchecker: {checker_line}{running}",
+        agent.name,
+        agent.path.display(),
+        field("branch"),
+        field("state"),
+    )
+}
+
 #[tool_router]
 impl Server {
     pub fn new(flag: Option<String>) -> Self {
@@ -390,77 +471,7 @@ impl Server {
             Ok(s) => s,
             Err(e) => return Ok(failure(e.to_string())),
         };
-        let me = status["repos"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|r| r["agents"].as_array().cloned().unwrap_or_default())
-            .find(|a| {
-                a["name"] == agent.name.as_str()
-                    && a["path"] == agent.path.to_str().unwrap_or_default()
-            });
-        let checker = status["checker"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|g| g["repo"] == agent.repo.to_str().unwrap_or_default());
-        let snap = checker.and_then(|g| {
-            g["agents"]
-                .as_array()?
-                .iter()
-                .find(|a| a["name"] == agent.name.as_str())
-                .cloned()
-        });
-        let sharing = match snap.as_ref().map(|s| &s["sharing"]) {
-            Some(s) if s["mode"] == "shared" => "shared".to_string(),
-            Some(s) => format!("unshared ({})", s["reason"].as_str().unwrap_or("?")),
-            None => "no snapshot yet (created on the first check)".into(),
-        };
-        let field = |k: &str| {
-            me.as_ref()
-                .and_then(|m| m[k].as_str())
-                .unwrap_or("?")
-                .to_string()
-        };
-        let running: String = me
-            .as_ref()
-            .and_then(|m| m["processes"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter(|p| p["state"] == "running")
-            .map(|p| {
-                format!(
-                    "\nprocess {} ({}): {}",
-                    p["id"],
-                    p["kind"].as_str().unwrap_or("?"),
-                    p["cmd"].as_str().unwrap_or("?")
-                )
-            })
-            .collect();
-        let memory = me
-            .as_ref()
-            .and_then(|m| m["memory_bytes"].as_u64())
-            .unwrap_or(0)
-            / 1048576;
-        let budget = me
-            .as_ref()
-            .and_then(|m| m["budget"].as_str())
-            .unwrap_or("ok")
-            .to_string();
-        let port = me
-            .as_ref()
-            .map(|m| m["port"].to_string())
-            .unwrap_or_default();
-        let typescript = checker
-            .map(|g| format!(", TypeScript {}", g["typescript"].as_str().unwrap_or("?")))
-            .unwrap_or_default();
-        Ok(text(format!(
-            "agent: {}\nworktree: {}\nbranch: {}\nstate: {}\nport: {port}\nmemory: {memory} MB (budget: {budget})\nchecker: {sharing}{typescript}{running}",
-            agent.name,
-            agent.path.display(),
-            field("branch"),
-            field("state"),
-        )))
+        Ok(text(format_status(&agent, &status)))
     }
 }
 
@@ -608,5 +619,109 @@ mod tests {
             "outer"
         );
         assert!(containing(&all, Path::new("/r/app2")).is_none());
+    }
+
+    #[test]
+    fn formats_status_with_and_without_shared_checker() {
+        let agent = Agent {
+            repo: "/r".into(),
+            name: "a".into(),
+            path: "/r/a".into(),
+        };
+        let render = |checker: Value| {
+            format_status(
+                &agent,
+                &json!({
+                    "repos": [{
+                        "root": "/r",
+                        "agents": [{
+                            "name": "a",
+                            "path": "/r/a",
+                            "branch": "a",
+                            "state": "ready",
+                            "port": 4100,
+                            "memory_bytes": 0,
+                            "budget": "ok",
+                            "processes": []
+                        }]
+                    }],
+                    "checker": checker
+                }),
+            )
+        };
+
+        let none = render(json!([]));
+        assert!(
+            none.contains("checker: no snapshot yet (created on the first check)"),
+            "{none}"
+        );
+        assert!(!none.contains("TypeScript"), "{none}");
+
+        let waiting = render(json!([{
+            "repo": "/r",
+            "typescript": "7.1.0-beta",
+            "agents": []
+        }]));
+        let expected_waiting =
+            "checker: no snapshot yet (created on the first check), TypeScript 7.1.0-beta";
+        assert!(waiting.contains(expected_waiting), "{waiting}");
+
+        let active = render(json!([{
+            "repo": "/r",
+            "typescript": "7.1.0-beta",
+            "agents": [{ "name": "a", "sharing": { "mode": "shared" } }]
+        }]));
+        assert!(
+            active.contains("checker: shared, TypeScript 7.1.0-beta"),
+            "{active}"
+        );
+
+        let unshared = render(json!([{
+            "repo": "/r",
+            "typescript": "7.1.0-beta",
+            "agents": [{
+                "name": "a",
+                "sharing": { "mode": "unshared", "reason": "dependencies differ" }
+            }]
+        }]));
+        assert!(
+            unshared.contains("checker: unshared (dependencies differ), TypeScript 7.1.0-beta"),
+            "{unshared}"
+        );
+
+        let no_checker_pairs = render(json!([{
+            "repo": "/r",
+            "pid": null,
+            "typescript": "",
+            "program_files": 0,
+            "restarts": 0,
+            "memory_bytes": 0,
+            "agents": [],
+            "pairs_checked": 2,
+            "conflicts": []
+        }]));
+        let expected =
+            "checker: no shared checker (2 pair(s) of agents checked for files git cannot merge)";
+        assert!(no_checker_pairs.contains(expected), "{no_checker_pairs}");
+        assert!(
+            !no_checker_pairs.contains("TypeScript"),
+            "{no_checker_pairs}"
+        );
+
+        let no_checker_empty = render(json!([{
+            "repo": "/r",
+            "pid": null,
+            "typescript": "",
+            "agents": [],
+            "pairs_checked": 0
+        }]));
+        assert!(
+            no_checker_empty.ends_with("checker: no shared checker"),
+            "{no_checker_empty}"
+        );
+        assert!(
+            !no_checker_empty.contains("TypeScript"),
+            "{no_checker_empty}"
+        );
     }
 }

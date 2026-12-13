@@ -104,13 +104,32 @@ fn label(host: &str) -> String {
         .to_string()
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn listing(routes: &Routes, port: u16, host: &str) -> Response<Body> {
     let mut names: Vec<String> = routes.read().unwrap().keys().cloned().collect();
     names.sort();
     let items: String = names
         .iter()
-        .map(|n| format!("<li><a href=\"http://{n}.localhost:{port}/\">{n}</a></li>"))
+        .map(|n| {
+            let n = escape_html(n);
+            format!("<li><a href=\"http://{n}.localhost:{port}/\">{n}</a></li>")
+        })
         .collect();
+    let host = escape_html(host);
     let body = format!(
         "<!doctype html><title>Strata</title><h1>No dev server for {host}</h1>{}",
         if names.is_empty() {
@@ -192,13 +211,38 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn host_labels() {
+        assert_eq!(label("Fix-Login.App.localhost:7355"), "fix-login.app");
+        assert_eq!(label("a.app.localhost"), "a.app");
+        assert_eq!(label("localhost:7355"), "localhost");
+    }
+
+    #[test]
+    fn escapes_html_special_characters() {
         assert_eq!(
-            super::label("Fix-Login.App.localhost:7355"),
-            "fix-login.app"
+            escape_html("<script>alert(\"x\" & 'y')</script>"),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
         );
-        assert_eq!(super::label("a.app.localhost"), "a.app");
-        assert_eq!(super::label("localhost:7355"), "localhost");
+        assert_eq!(escape_html("a.app.localhost:7355"), "a.app.localhost:7355");
+    }
+
+    #[tokio::test]
+    async fn listing_escapes_host_and_routes() {
+        let routes: Routes = Default::default();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4100));
+        routes.write().unwrap().insert("a\"<x>.app".into(), addr);
+        let resp = listing(&routes, 7355, "<script>alert('xss')</script>");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(!body.contains("<script>"), "{body}");
+        assert!(
+            body.contains("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(body.contains("a&quot;&lt;x&gt;.app"), "{body}");
     }
 }

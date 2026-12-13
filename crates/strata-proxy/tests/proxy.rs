@@ -149,3 +149,12 @@ async fn a_held_port_names_its_holder() {
     );
     assert!(err.contains("dev.proxy_port"), "{err}");
 }
+
+#[tokio::test]
+async fn unknown_host_is_html_escaped() {
+    let (port, _) = proxy().await;
+    let (status, body) = get(port, "a&b'c.localhost").await;
+    assert_eq!(status, 404);
+    assert!(body.contains("a&amp;b&#x27;c.localhost"), "{body}");
+    assert!(!body.contains("a&b'c.localhost"), "{body}");
+}
